@@ -1,0 +1,102 @@
+# GitHub 备用线路同步(技术方案 7.3)。
+# 复制到公开的 releases 仓库(例如 yourname/releases)的 .github/workflows/portal-sync.yml。
+#
+# 在该仓库 Settings 中配置:
+#   Variables → PORTAL_API            主站地址,例如 https://xiaofany.com
+#   Secrets   → PORTAL_CALLBACK_TOKEN xiaofany.com 后台创建的 Token(权限 mirror:callback)
+#
+# 由 xiaofany.com 发布版本后发送 repository_dispatch(event_type: portal-sync)触发:
+# 从 R2 下载文件 → 校验哈希 → 上传到 {slug}-v{version} Release → 回写主站
+# → 软件再把 GitHub 线路的 latest.yml 覆盖到 {slug}-latest 滚动 Release。
+name: portal-sync
+
+on:
+  repository_dispatch:
+    types: [portal-sync]
+
+permissions:
+  contents: write
+
+concurrency:
+  # 同一个软件串行执行,避免滚动 Release 被并发覆盖
+  group: portal-sync-${{ github.event.client_payload.slug }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # 通过环境变量传入,避免在脚本中直接展开不可信内容
+      PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+      PORTAL_API: ${{ vars.PORTAL_API }}
+      CALLBACK_TOKEN: ${{ secrets.PORTAL_CALLBACK_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Sync release assets
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          printf '%s' "$PAYLOAD" > payload.json
+          RELEASE_ID=$(jq -r .releaseId payload.json)
+          SLUG=$(jq -r .slug payload.json)
+          TAG=$(jq -r .tag payload.json)
+          LATEST_TAG=$(jq -r '.latestTag // empty' payload.json)
+          CHANNEL=$(jq -r '.channel // "stable"' payload.json)
+          TITLE=$(jq -r .title payload.json)
+
+          callback() {
+            curl -fsS --retry 5 --retry-all-errors -X POST "$PORTAL_API/api/v1/mirrors/callback" \
+              -H "Authorization: Bearer $CALLBACK_TOKEN" -H 'Content-Type: application/json' -d "$1"
+          }
+          on_error() {
+            callback "$(jq -nc --arg id "$RELEASE_ID" --arg e "GitHub Actions 失败:$RUN_URL" \
+              '{releaseId:$id,status:"failed",error:$e}')" || true
+          }
+          trap on_error ERR
+
+          callback "$(jq -nc --arg id "$RELEASE_ID" '{releaseId:$id,status:"syncing"}')"
+
+          mkdir -p files
+          jq -c '.assets[]' payload.json | while read -r asset; do
+            FILE=$(jq -r .filename <<<"$asset")
+            URL=$(jq -r .url <<<"$asset")
+            SIZE=$(jq -r .size <<<"$asset")
+            SHA512=$(jq -r '.sha512 // empty' <<<"$asset")
+            SHA256=$(jq -r .sha256 <<<"$asset")
+            echo "↓ $FILE"
+            curl -fL --retry 5 --retry-all-errors -o "files/$FILE" "$URL"
+            [ "$(stat -c%s "files/$FILE")" = "$SIZE" ] || { echo "::error::$FILE 大小不一致"; exit 1; }
+            if [ -n "$SHA512" ]; then
+              [ "$(openssl dgst -sha512 -binary "files/$FILE" | base64 -w0)" = "$SHA512" ] || { echo "::error::$FILE sha512 不一致"; exit 1; }
+            else
+              [ "$(sha256sum "files/$FILE" | cut -d' ' -f1)" = "$SHA256" ] || { echo "::error::$FILE sha256 不一致"; exit 1; }
+            fi
+          done
+
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$REPO" --title "$TITLE" \
+              --notes "由 xiaofany.com 同步的备用下载线路。" --latest=false
+          fi
+          gh release upload "$TAG" files/* --repo "$REPO" --clobber
+
+          ASSETS=$(jq -c --arg repo "$REPO" --arg tag "$TAG" \
+            '[.assets[] | {assetId, url: ("https://github.com/" + $repo + "/releases/download/" + $tag + "/" + .filename)}]' payload.json)
+          callback "$(jq -nc --arg id "$RELEASE_ID" --argjson a "$ASSETS" '{releaseId:$id,status:"done",assets:$a}')"
+          trap - ERR
+
+          # 滚动 Release:只放文件地址指向 GitHub 的 latest.yml(electron-updater 备用 feed)
+          if [ -n "$LATEST_TAG" ]; then
+            FILE_NAME=$([ "$CHANNEL" = "stable" ] && echo latest.yml || echo "$CHANNEL.yml")
+            if curl -fsS -o "$FILE_NAME" "$PORTAL_API/api/update/$SLUG/$FILE_NAME?mirror=github"; then
+              if ! gh release view "$LATEST_TAG" --repo "$REPO" >/dev/null 2>&1; then
+                gh release create "$LATEST_TAG" --repo "$REPO" --title "$SLUG 最新版本清单" \
+                  --notes "electron-updater 备用更新源,只包含 $FILE_NAME。" --latest=false
+              fi
+              gh release upload "$LATEST_TAG" "$FILE_NAME" --repo "$REPO" --clobber
+            else
+              echo "::warning::未更新滚动 Release:最新版本尚未同步到 GitHub(同步的是旧版本时属正常)"
+            fi
+          fi
