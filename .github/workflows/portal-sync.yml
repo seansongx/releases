@@ -1,13 +1,16 @@
-# GitHub 备用线路同步(技术方案 7.3)。
+# GitHub 备用线路同步(docs/架构设计.md「GitHub Releases(备用线路)」)。
 # 复制到公开的 releases 仓库(例如 yourname/releases)的 .github/workflows/portal-sync.yml。
+# 这个文件改过后,要把新版本再复制过去。
 #
 # 在该仓库 Settings 中配置:
 #   Variables → PORTAL_API            主站地址,例如 https://xiaofany.com
 #   Secrets   → PORTAL_CALLBACK_TOKEN xiaofany.com 后台创建的 Token(权限 mirror:callback)
 #
 # 由 xiaofany.com 发布版本后发送 repository_dispatch(event_type: portal-sync)触发:
-# 从 R2 下载文件 → 校验哈希 → 上传到 {slug}-v{version} Release → 回写主站
-# → 软件再把 GitHub 线路的 latest.yml 覆盖到 {slug}-latest 滚动 Release。
+# 1. files:从 R2 下载文件 → 校验哈希 → 上传到 {slug}-v{version} Release → 回写主站
+#    (主站按 releases 仓库、tag、文件名自己算下载地址,不采用回调里的地址)
+# 2. feed(只有 Electron 软件):从主站取 GitHub 线路的 latest.yml 和 beta.yml,覆盖到 {slug}-latest 滚动 Release
+#    (每次都刷新所有渠道;没有测试版时 beta.yml 与 latest.yml 相同)
 name: portal-sync
 
 on:
@@ -17,15 +20,15 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  # 同一个软件串行执行,避免滚动 Release 被并发覆盖
-  group: portal-sync-${{ github.event.client_payload.slug }}
-  cancel-in-progress: false
-
 jobs:
-  sync:
+  files:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    # 按版本分组:不同版本可以并行,互不取消。
+    # (同一组最多一个运行中、一个排队中,新的进来会取消排队中的那个;按软件分组时,连续发布会把中间的版本无声丢掉)
+    concurrency:
+      group: portal-sync-files-${{ github.event.client_payload.tag }}
+      cancel-in-progress: false
     env:
       # 通过环境变量传入,避免在脚本中直接展开不可信内容
       PAYLOAD: ${{ toJSON(github.event.client_payload) }}
@@ -37,27 +40,35 @@ jobs:
     steps:
       - name: Sync release assets
         shell: bash
+        # 比整个 job 的超时短:超时时这一步算失败,下面的失败回调还有时间执行
+        timeout-minutes: 80
         run: |
           set -Eeuo pipefail
           printf '%s' "$PAYLOAD" > payload.json
           RELEASE_ID=$(jq -r .releaseId payload.json)
-          SLUG=$(jq -r .slug payload.json)
           TAG=$(jq -r .tag payload.json)
-          LATEST_TAG=$(jq -r '.latestTag // empty' payload.json)
-          CHANNEL=$(jq -r '.channel // "stable"' payload.json)
           TITLE=$(jq -r .title payload.json)
+
+          # 失败原因写进这个文件,由下面的「Report failure」回写主站,后台直接能看到(GitHub 在国内不一定打得开)。
+          # 下载循环在管道的子 shell 里,变量传不出来,只能用文件
+          ERR_FILE="$RUNNER_TEMP/portal-sync-error"
+          fail() { printf '%s' "$1" > "$ERR_FILE"; echo "::error::$1"; exit 1; }
+          # 执行命令;失败时把它输出的最后几行作为原因
+          run() {
+            local what=$1 out
+            shift
+            if ! out=$("$@" 2>&1); then
+              fail "$what 失败:$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+            fi
+            [ -z "$out" ] || printf '%s\n' "$out"
+          }
 
           callback() {
             curl -fsS --retry 5 --retry-all-errors -X POST "$PORTAL_API/api/v1/mirrors/callback" \
               -H "Authorization: Bearer $CALLBACK_TOKEN" -H 'Content-Type: application/json' -d "$1"
           }
-          on_error() {
-            callback "$(jq -nc --arg id "$RELEASE_ID" --arg e "GitHub Actions 失败:$RUN_URL" \
-              '{releaseId:$id,status:"failed",error:$e}')" || true
-          }
-          trap on_error ERR
 
-          callback "$(jq -nc --arg id "$RELEASE_ID" '{releaseId:$id,status:"syncing"}')"
+          run "回写主站(syncing)" callback "$(jq -nc --arg id "$RELEASE_ID" '{releaseId:$id,status:"syncing"}')"
 
           mkdir -p files
           jq -c '.assets[]' payload.json | while read -r asset; do
@@ -67,36 +78,79 @@ jobs:
             SHA512=$(jq -r '.sha512 // empty' <<<"$asset")
             SHA256=$(jq -r .sha256 <<<"$asset")
             echo "↓ $FILE"
-            curl -fL --retry 5 --retry-all-errors -o "files/$FILE" "$URL"
-            [ "$(stat -c%s "files/$FILE")" = "$SIZE" ] || { echo "::error::$FILE 大小不一致"; exit 1; }
+            run "从 R2 下载 $FILE" curl -fsSL --retry 5 --retry-all-errors -o "files/$FILE" "$URL"
+            ACTUAL=$(stat -c%s "files/$FILE")
+            [ "$ACTUAL" = "$SIZE" ] || fail "$FILE 大小不一致(应为 $SIZE 字节,下载到 $ACTUAL 字节)"
             if [ -n "$SHA512" ]; then
-              [ "$(openssl dgst -sha512 -binary "files/$FILE" | base64 -w0)" = "$SHA512" ] || { echo "::error::$FILE sha512 不一致"; exit 1; }
+              [ "$(openssl dgst -sha512 -binary "files/$FILE" | base64 -w0)" = "$SHA512" ] || fail "$FILE sha512 不一致,R2 上的文件可能被改过"
             else
-              [ "$(sha256sum "files/$FILE" | cut -d' ' -f1)" = "$SHA256" ] || { echo "::error::$FILE sha256 不一致"; exit 1; }
+              [ "$(sha256sum "files/$FILE" | cut -d' ' -f1)" = "$SHA256" ] || fail "$FILE sha256 不一致,R2 上的文件可能被改过"
             fi
           done
 
           if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$REPO" --title "$TITLE" \
+            run "创建 Release $TAG" gh release create "$TAG" --repo "$REPO" --title "$TITLE" \
               --notes "由 xiaofany.com 同步的备用下载线路。" --latest=false
           fi
-          gh release upload "$TAG" files/* --repo "$REPO" --clobber
+          run "上传到 Release $TAG" gh release upload "$TAG" files/* --repo "$REPO" --clobber
 
+          # url 只为兼容旧版主站(当时是必填);新版主站自己算地址
           ASSETS=$(jq -c --arg repo "$REPO" --arg tag "$TAG" \
             '[.assets[] | {assetId, url: ("https://github.com/" + $repo + "/releases/download/" + $tag + "/" + .filename)}]' payload.json)
-          callback "$(jq -nc --arg id "$RELEASE_ID" --argjson a "$ASSETS" '{releaseId:$id,status:"done",assets:$a}')"
-          trap - ERR
+          run "回写主站(done)" callback "$(jq -nc --arg id "$RELEASE_ID" --argjson a "$ASSETS" '{releaseId:$id,status:"done",assets:$a}')"
 
-          # 滚动 Release:只放文件地址指向 GitHub 的 latest.yml(electron-updater 备用 feed)
-          if [ -n "$LATEST_TAG" ]; then
-            FILE_NAME=$([ "$CHANNEL" = "stable" ] && echo latest.yml || echo "$CHANNEL.yml")
+      # 任何失败(包括超时、被取消)都回写 failed,否则后台的状态会一直停在「排队中 / 同步中」。
+      # 带上一步记下的原因(截断后附运行链接;回调的 error 最长 2000 字),新旧主站都接受
+      - name: Report failure
+        if: ${{ failure() || cancelled() }}
+        shell: bash
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          RELEASE_ID=$(jq -r .releaseId <<<"$PAYLOAD")
+          ERR_FILE="$RUNNER_TEMP/portal-sync-error"
+          if [ -s "$ERR_FILE" ]; then
+            REASON=$(cat "$ERR_FILE")
+          elif [ "$JOB_STATUS" = "cancelled" ]; then
+            REASON="GitHub Actions 被取消"
+          else
+            REASON="GitHub Actions 执行失败或超时,原因见运行日志"
+          fi
+          curl -fsS --retry 5 --retry-all-errors -X POST "$PORTAL_API/api/v1/mirrors/callback" \
+            -H "Authorization: Bearer $CALLBACK_TOKEN" -H 'Content-Type: application/json' \
+            -d "$(jq -nc --arg id "$RELEASE_ID" --arg r "$REASON" --arg url "$RUN_URL" \
+              '{releaseId:$id,status:"failed",error:(($r | .[0:1500]) + "(" + $url + ")")}')" || true
+
+  feed:
+    needs: files
+    if: ${{ github.event.client_payload.latestTag }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 按软件分组,新的取消旧的:每次都从主站取当前的清单,被取消的那次不会丢信息
+    concurrency:
+      group: portal-sync-feed-${{ github.event.client_payload.slug }}
+      cancel-in-progress: true
+    env:
+      SLUG: ${{ github.event.client_payload.slug }}
+      LATEST_TAG: ${{ github.event.client_payload.latestTag }}
+      PORTAL_API: ${{ vars.PORTAL_API }}
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Update rolling feed
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # 滚动 Release:只放文件地址指向 GitHub 的升级清单(electron-updater 备用 feed)
+          if ! gh release view "$LATEST_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$LATEST_TAG" --repo "$REPO" --title "$SLUG 最新版本清单" \
+              --notes "electron-updater 备用更新源,只包含升级清单。" --latest=false
+          fi
+          # 所有渠道都刷新(新的 run 会取消旧的,不能只管本次的渠道)。没有测试版时 beta.yml 与 latest.yml 相同(测试版客户端也接受正式版)
+          for FILE_NAME in latest.yml beta.yml; do
             if curl -fsS -o "$FILE_NAME" "$PORTAL_API/api/update/$SLUG/$FILE_NAME?mirror=github"; then
-              if ! gh release view "$LATEST_TAG" --repo "$REPO" >/dev/null 2>&1; then
-                gh release create "$LATEST_TAG" --repo "$REPO" --title "$SLUG 最新版本清单" \
-                  --notes "electron-updater 备用更新源,只包含 $FILE_NAME。" --latest=false
-              fi
               gh release upload "$LATEST_TAG" "$FILE_NAME" --repo "$REPO" --clobber
             else
-              echo "::warning::未更新滚动 Release:最新版本尚未同步到 GitHub(同步的是旧版本时属正常)"
+              echo "::warning::未更新 $FILE_NAME:该渠道最新的版本还没同步到 GitHub(同步的是旧版本时属正常)"
             fi
-          fi
+          done
