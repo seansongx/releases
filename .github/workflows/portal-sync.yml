@@ -9,8 +9,8 @@
 # 由 xiaofany.com 发布版本后发送 repository_dispatch(event_type: portal-sync)触发:
 # 1. files:从 R2 下载文件 → 校验哈希 → 上传到 {slug}-v{version} Release → 回写主站
 #    (主站按 releases 仓库、tag、文件名自己算下载地址,不采用回调里的地址)
-# 2. feed(只有 Electron 软件):从主站取 GitHub 线路的 latest.yml 和 beta.yml,覆盖到 {slug}-latest 滚动 Release
-#    (每次都刷新所有渠道;没有测试版时 beta.yml 与 latest.yml 相同)
+# 2. feed(Electron 和 Tauri 软件):从主站取 GitHub 线路的升级清单(latest.yml、beta.yml 或 latest.json、beta.json),覆盖到 {slug}-latest 滚动 Release
+#    (每次都刷新所有渠道;没有测试版时 beta 与 latest 相同)
 name: portal-sync
 
 on:
@@ -133,6 +133,8 @@ jobs:
     env:
       SLUG: ${{ github.event.client_payload.slug }}
       LATEST_TAG: ${{ github.event.client_payload.latestTag }}
+      # 旧版主站不传 feedFiles,那时只有 Electron 软件有清单
+      FEED_FILES: ${{ join(github.event.client_payload.feedFiles, ' ') || 'latest.yml beta.yml' }}
       PORTAL_API: ${{ vars.PORTAL_API }}
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -141,16 +143,16 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          # 滚动 Release:只放文件地址指向 GitHub 的升级清单(electron-updater 备用 feed)
+          # 滚动 Release:只放文件地址指向 GitHub 的升级清单
           if ! gh release view "$LATEST_TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release create "$LATEST_TAG" --repo "$REPO" --title "$SLUG 最新版本清单" \
-              --notes "electron-updater 备用更新源,只包含升级清单。" --latest=false
+              --notes "自动升级的备用更新源,只包含升级清单。" --latest=false
           fi
-          # 所有渠道都刷新(新的 run 会取消旧的,不能只管本次的渠道)。没有测试版时 beta.yml 与 latest.yml 相同(测试版客户端也接受正式版)
-          for FILE_NAME in latest.yml beta.yml; do
+          # 所有渠道都刷新(新的 run 会取消旧的,不能只管本次的渠道)。没有测试版时 beta 与 latest 相同(测试版客户端也接受正式版)
+          for FILE_NAME in $FEED_FILES; do
             if curl -fsS -o "$FILE_NAME" "$PORTAL_API/api/update/$SLUG/$FILE_NAME?mirror=github"; then
               gh release upload "$LATEST_TAG" "$FILE_NAME" --repo "$REPO" --clobber
             else
-              echo "::warning::未更新 $FILE_NAME:该渠道最新的版本还没同步到 GitHub(同步的是旧版本时属正常)"
+              echo "::warning::未更新 $FILE_NAME:该渠道最新的版本还没同步到 GitHub,或正在灰度(同步的是旧版本时属正常)"
             fi
           done
